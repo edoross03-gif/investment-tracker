@@ -11,6 +11,8 @@ import { useEffect, type ReactNode } from "react";
 
 import appCss from "../styles.css?url";
 import { reportLovableError } from "../lib/lovable-error-reporting";
+import { AuthProvider, useAuth } from "@/lib/auth";
+import { Button } from "@/components/ui/button";
 import { Toaster } from "@/components/ui/sonner";
 
 function NotFoundComponent() {
@@ -77,17 +79,30 @@ function RootShell({ children }: { children: ReactNode }) {
 function RootComponent() {
   const { queryClient } = Route.useRouteContext();
 
+  return (
+    <QueryClientProvider client={queryClient}>
+      <AuthProvider>
+        <Shell />
+      </AuthProvider>
+      <Toaster />
+    </QueryClientProvider>
+  );
+}
+
+function Shell() {
+  const { user, loading, signOut } = useAuth();
+
   const navItems = [
     { to: "/dashboard", label: "Dashboard" },
     { to: "/upload", label: "Upload" },
   ] as const;
 
   return (
-    <QueryClientProvider client={queryClient}>
-      <div className="min-h-screen">
-        <header className="border-b border-border">
-          <div className="mx-auto flex max-w-6xl items-center gap-8 px-6 py-4">
-            <span className="text-sm font-semibold tracking-tight">Portfolio</span>
+    <div className="min-h-screen">
+      <header className="border-b border-border">
+        <div className="mx-auto flex max-w-6xl items-center gap-8 px-6 py-4">
+          <span className="text-sm font-semibold tracking-tight">Portfolio</span>
+          {user && (
             <nav className="flex items-center gap-1">
               {navItems.map((it) => (
                 <Link
@@ -101,13 +116,26 @@ function RootComponent() {
                 </Link>
               ))}
             </nav>
+          )}
+          <div className="ml-auto flex items-center gap-3 text-sm">
+            {loading ? null : user ? (
+              <>
+                <span className="text-muted-foreground">{user.email}</span>
+                <Button variant="outline" size="sm" onClick={signOut}>
+                  Sign out
+                </Button>
+              </>
+            ) : (
+              <Link to="/login" className="text-sm text-primary hover:underline">
+                Sign in
+              </Link>
+            )}
           </div>
-        </header>
-        <main className="mx-auto max-w-6xl px-6 py-8">
-          <Outlet />
-        </main>
-      </div>
-      <Toaster />
-    </QueryClientProvider>
+        </div>
+      </header>
+      <main className="mx-auto max-w-6xl px-6 py-8">
+        <Outlet />
+      </main>
+    </div>
   );
 }

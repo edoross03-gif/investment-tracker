@@ -28,7 +28,7 @@ export type Database = {
           quantity: number
           ticker: string
           updated_at: string
-          user_id: string | null
+          user_id: string
         }
         Insert: {
           asset_type?: string | null
@@ -43,7 +43,7 @@ export type Database = {
           quantity: number
           ticker: string
           updated_at?: string
-          user_id?: string | null
+          user_id: string
         }
         Update: {
           asset_type?: string | null
@@ -70,7 +70,7 @@ export type Database = {
           realized_eur: number
           ticker: string | null
           updated_at: string
-          user_id: string | null
+          user_id: string
         }
         Insert: {
           id?: string
@@ -79,7 +79,7 @@ export type Database = {
           realized_eur: number
           ticker?: string | null
           updated_at?: string
-          user_id?: string | null
+          user_id: string
         }
         Update: {
           id?: string
