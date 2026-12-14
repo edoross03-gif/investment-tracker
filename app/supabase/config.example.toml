@@ -1,2 +1,8 @@
 # Copy to config.toml (not in git) and set your Supabase project ref.
 project_id = "your-project-ref"
+
+# Lock the price function to signed-in users. `supabase.functions.invoke`
+# already sends the session token, so no client change is needed. Apply
+# with: supabase functions deploy get-prices
+[functions.get-prices]
+verify_jwt = true

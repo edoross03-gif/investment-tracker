@@ -1,6 +1,7 @@
-import { createFileRoute, useNavigate } from "@tanstack/react-router";
+import { createFileRoute, redirect, useNavigate } from "@tanstack/react-router";
 import { useMemo, useState } from "react";
 import { supabase } from "@/integrations/supabase/client";
+import { useAuth } from "@/lib/auth";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -19,6 +20,11 @@ import {
 import { cn } from "@/lib/utils";
 
 export const Route = createFileRoute("/upload")({
+  // UX guard only — RLS is the real enforcement.
+  beforeLoad: async () => {
+    const { data } = await supabase.auth.getSession();
+    if (!data.session) throw redirect({ to: "/login" });
+  },
   head: () => ({ meta: [{ title: "Upload — Portfolio" }] }),
   component: UploadPage,
 });
@@ -31,6 +37,7 @@ function makeKey() {
 
 function UploadPage() {
   const navigate = useNavigate();
+  const { user } = useAuth();
   const [source, setSource] = useState<Source>("revolut");
   const [files, setFiles] = useState<File[]>([]);
   const [notes, setNotes] = useState<string[]>([]);
@@ -100,6 +107,10 @@ function UploadPage() {
   }
 
   async function onSave() {
+    if (!user) {
+      toast.error("You need to be signed in to save.");
+      return;
+    }
     const clean = rows
       .map((r) => ({
         ticker: r.ticker.trim().toUpperCase(),
@@ -121,32 +132,43 @@ function UploadPage() {
     setSaving(true);
     try {
       const { error: delErr } = await supabase
-        .from("positions").delete().eq("platform", source);
+        .from("positions")
+        .delete()
+        .eq("user_id", user.id)
+        .eq("platform", source);
       if (delErr) throw delErr;
 
       const { error: delRzErr } = await supabase
-        .from("realized_pnl").delete().eq("platform", source);
+        .from("realized_pnl")
+        .delete()
+        .eq("user_id", user.id)
+        .eq("platform", source);
       if (delRzErr) throw delRzErr;
 
       if (clean.length > 0) {
-        const { error: insErr } = await supabase.from("positions").insert(clean);
+        const { error: insErr } = await supabase
+          .from("positions")
+          .insert(clean.map((r) => ({ ...r, user_id: user.id })));
         if (insErr) throw insErr;
       }
 
       if (realized.length > 0) {
-        const { error: insRzErr } = await supabase
-          .from("realized_pnl")
-          .insert(realized.map((r) => ({
+        const { error: insRzErr } = await supabase.from("realized_pnl").insert(
+          realized.map((r) => ({
             platform: r.platform,
             ticker: r.ticker,
             kind: r.kind,
             realized_eur: r.realized_eur,
-          })));
+            user_id: user.id,
+          })),
+        );
         if (insRzErr) throw insRzErr;
       }
 
       await supabase.from("upload_history").insert({
-        source, rows_processed: clean.length,
+        source,
+        rows_processed: clean.length,
+        user_id: user.id,
       });
 
       toast.success(`Saved ${clean.length} positions, ${realized.length} realized to ${source}.`);

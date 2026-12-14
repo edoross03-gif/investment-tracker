@@ -13,9 +13,13 @@ sector allocation and time-weighted return.
 | `engine/` | Reads the Excel tracker, prices every position (stored or live from Yahoo Finance), converts to EUR / USD / CHF / GBP / JPY, computes P&L per position and sector and a return table from price history, exports to Excel. Streamlit dashboard on top: metric cards, allocation and P&L charts, side-by-side comparison of two portfolios | Works locally |
 | `app/` | Web app: upload a Revolut (`.xlsx`) or Crypto.com (`.csv`) statement, review the parsed positions, save them, see a live dashboard. Prices come from a Supabase edge function (CoinGecko for crypto, Yahoo Finance for securities, Frankfurter for FX). Realized P&L split by sales, dividends, coupons | Prototype |
 
-**The app has no sign-in yet.** Its latest migration (`app/drizzle/migrations/0000_open_access_no_auth.sql`) opens
-the tables to anyone holding the project's public key, as one shared data set. That is fine for a prototype with
-sample data and wrong for real holdings on a hosted instance. Closing it is the last item under Next.
+**The app now has sign-in (magic link, single user).** Supabase Auth + per-user row-level security
+(`app/supabase/migrations/20261209130000_restore_per_user_rls.sql`): every row carries the owner's
+`user_id`, and Postgres refuses queries from anyone else. The open-access migration that used to
+open the tables to anyone holding the public key has been deleted. **Do not apply the new migration
+to the live database until the existing rows have been backed up and re-assigned to your user id**
+(see the auth plan in the branch notes) — until then the app must only run against a local / staging
+project. Supabase migrations are the source of truth for the schema; do not re-run Drizzle migrations.
 
 ## Folders
 
@@ -97,4 +101,4 @@ previous one; the dashboard shows only the newest upload of each platform.
 - [ ] More statement parsers (the Excel tracker itself, other brokers)
 - [ ] Tests for the parsers and the P&L maths (today they are checked by hand against real statements)
 - [ ] Transfers to an own wallet should carry their cost with them, not count as a gain or loss
-- [ ] Sign-in and per-user data checked end to end before the app is hosted anywhere public
+- [x] Sign-in and per-user data checked end to end before the app is hosted anywhere public (magic link + RLS on branch `auth/per-user-rls`; migration not yet applied to live — back up and re-assign existing rows first)

@@ -1,6 +1,7 @@
-import { createFileRoute } from "@tanstack/react-router";
+import { createFileRoute, redirect } from "@tanstack/react-router";
 import { useEffect, useMemo, useState, useCallback } from "react";
 import { supabase } from "@/integrations/supabase/client";
+import { useAuth } from "@/lib/auth";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import {
@@ -11,6 +12,11 @@ import { toast } from "sonner";
 import { cn } from "@/lib/utils";
 
 export const Route = createFileRoute("/dashboard")({
+  // UX guard only — RLS is the real enforcement.
+  beforeLoad: async () => {
+    const { data } = await supabase.auth.getSession();
+    if (!data.session) throw redirect({ to: "/login" });
+  },
   head: () => ({ meta: [{ title: "Dashboard — Portfolio" }] }),
   component: DashboardPage,
 });
@@ -40,7 +46,7 @@ type RealizedRow = {
 };
 
 // An upload is a full snapshot of one platform and replaces the previous one. Older snapshots can
-// survive in the database (uploads made under different sign-ins could not delete each other's
+// survive in the database (uploads made before per-user scoping could not delete each other's
 // rows), and counting them would double every total. Keep only the newest upload of each platform.
 function latestUpload<T extends { platform: string | null }>(
   rows: T[],
@@ -80,6 +86,7 @@ const fmtPct = (n: number) =>
   `${n >= 0 ? "+" : ""}${n.toFixed(2)}%`;
 
 function DashboardPage() {
+  const { user } = useAuth();
   const [positions, setPositions] = useState<Position[]>([]);
   const [realized, setRealized] = useState<RealizedRow[]>([]);
   const [loading, setLoading] = useState(true);
@@ -119,17 +126,22 @@ function DashboardPage() {
   }, []);
 
   useEffect(() => {
+    if (!user) return; // route guard already redirects; be explicit
     (async () => {
       try {
         const [posRes, rzRes] = await Promise.all([
           supabase
             .from("positions")
-            .select("id, ticker, name, platform, asset_type, quantity, avg_buy_price, native_currency, manual_price, created_at")
+            .select(
+              "id, ticker, name, platform, asset_type, quantity, avg_buy_price, native_currency, manual_price, created_at",
+            )
+            .eq("user_id", user.id)
             .order("platform", { ascending: true })
             .order("ticker", { ascending: true }),
           supabase
             .from("realized_pnl")
             .select("id, ticker, platform, kind, realized_eur, updated_at")
+            .eq("user_id", user.id)
             .order("platform", { ascending: true })
             .order("ticker", { ascending: true }),
         ]);
@@ -148,7 +160,7 @@ function DashboardPage() {
         setLoading(false);
       }
     })();
-  }, [fetchPrices]);
+  }, [fetchPrices, user]);
 
   const rows = useMemo(() => {
     return positions.map((p) => {
