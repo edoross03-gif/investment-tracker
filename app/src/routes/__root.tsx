@@ -79,7 +79,7 @@ function RootComponent() {
 
   const navItems = [
     { to: "/dashboard", label: "Dashboard" },
-    { to: "/upload", label: "Upload" },
+    { to: "/upload", label: "Statements" },
   ] as const;
 
   return (
@@ -107,7 +107,7 @@ function RootComponent() {
           <Outlet />
         </main>
       </div>
-      <Toaster />
+      <Toaster theme="dark" />
     </QueryClientProvider>
   );
 }

@@ -11,18 +11,19 @@ sector allocation and time-weighted return.
 | Part | What it does today | State |
 |---|---|---|
 | `engine/` | Reads the Excel tracker, prices every position (stored or live from Yahoo Finance), converts to EUR / USD / CHF / GBP / JPY, computes P&L per position and sector and a return table from price history, exports to Excel. Streamlit dashboard on top: metric cards, allocation and P&L charts, side-by-side comparison of two portfolios | Works locally |
-| `app/` | Web app: upload a Revolut (`.xlsx`) or Crypto.com (`.csv`) statement, review the parsed positions, save them, see a live dashboard. Prices come from a Supabase edge function (CoinGecko for crypto, Yahoo Finance for securities, Frankfurter for FX). Realized P&L split by sales, dividends, coupons | Prototype |
+| `app/` | Web app: drop in Revolut, Crypto.com, Bitpanda and Young Platform statements and see the portfolio: value, gains, cash, sales and income by year, coins moved out. Statements add up over time and overlaps are skipped | Works locally |
 
-**The app has no sign-in yet.** Its latest migration (`app/drizzle/migrations/0000_open_access_no_auth.sql`) opens
-the tables to anyone holding the project's public key, as one shared data set. That is fine for a prototype with
-sample data and wrong for real holdings on a hosted instance. Closing it is the last item under Next.
+**The app runs on one computer only.** It has no sign-in, so it listens on `127.0.0.1` and refuses requests from other
+machines and other websites (`app/src/start.ts`, `app/vite.config.ts`). Statements and settings are kept in
+`data/portfolio.json`, which git ignores. The only thing sent out is the list of symbols to price. The Supabase code
+(`app/supabase/`, `app/drizzle/`, `app/src/integrations/`) is left from the prototype and no longer used.
 
 ## Folders
 
 | Folder | What is in it |
 |---|---|
 | `engine/` | `pnl_engine.py` (P&L, FX, TWR, CLI), `dashboard.py` (Streamlit), `requirements.txt` |
-| `app/` | TanStack Start + React 19 + Tailwind 4 + shadcn/ui, Supabase (Postgres, edge function `get-prices`). Started on Lovable. Parsers in `src/lib/parsers.ts`, pages in `src/routes/` |
+| `app/` | TanStack Start + React 19 + Tailwind 4 + shadcn/ui. Started on Lovable. Parsers in `src/lib/parsers.ts`, portfolio model in `src/lib/portfolio.ts`, storage and prices in `src/lib/portfolio.server.ts`, pages in `src/routes/`, tests in `tests/` |
 | `data/` | The tracker spreadsheet and broker statements. **Never in git**: only `.gitkeep` is tracked |
 
 ## Run the engine
@@ -54,47 +55,59 @@ Two things worth knowing:
 
 ## Run the app
 
-```bash
-cd app && cp .env.example .env
-```
-
-Fill `.env` with the Supabase project's URL and publishable key, copy `supabase/config.example.toml` to
-`supabase/config.toml` with your project ref, then:
+On Windows, double-click `start-tracker.cmd`: it starts the app and opens http://localhost:8082/dashboard. Or:
 
 ```bash
-bun install
+cd app && npm run dev -- --port 8082
 ```
+
+First time only, install the packages. The lockfile is Bun's (`bun.lock`) and plain `npm install` stops on a
+peer-dependency conflict, so use `bun install`, or `npx bun@1 install` without Bun.
 
 ```bash
-bun run dev
+cd app && npm test
 ```
 
-The lockfile is Bun's (`bun.lock`). Plain `npm install` stops on a peer-dependency conflict; without Bun installed,
-`npx bun@1 install` does the same job and `npm run dev` then works.
-
-The database schema is in `app/supabase/migrations/`. Each upload is a full snapshot of one platform and replaces the
-previous one; the dashboard shows only the newest upload of each platform.
+Prices: CoinGecko (crypto, and gold through PAX Gold), Yahoo Finance (shares, other metals), Frankfurter/ECB (currencies), refreshed when older than five minutes.
+If a price cannot be renewed the last known one stays, and the dashboard says so. What nobody quotes (bonds) takes a
+price typed by hand. To back up the app, copy `data/portfolio.json`. `PORTFOLIO_DATA_DIR` points it to another folder.
 
 ### How the statements are read
 
-- **Select every statement of a platform at once.** Positions are rebuilt from the first transaction, so a statement
-  read alone gets quantities and average costs wrong. The upload page takes several files and drops rows that appear
-  in more than one. If more of a coin went out than the files show coming in, it says the history is incomplete.
+- **Give it the whole history.** Positions are rebuilt from the first transaction. Files can be added in any order, at
+  any time: rows that appear in more than one count once. If more went out than ever came in, the dashboard says the
+  history is incomplete. Crypto.com exports 3 years at most, so an older account needs one file per stretch: the
+  Statements page shows what the files cover together and any empty stretch between two of them.
 - **Crypto.com.** An exchange is one row with two legs: the coin given up in `Currency` and the coin received in
   `To Currency`. Both are booked, at the value of the row. Staking lock-ups and other moves between your own wallets
   change nothing. Rows valued in USD are converted to EUR at the ECB rate of their own date.
 - **Revolut.** European shares get their exchange suffix (`DHL` becomes `DHL.DE`), because the bare symbol can be a
   different company on the price feed. A redeemed bond closes the position like a sale.
-- Average cost is the running weighted average in EUR. Coins sent to another wallet are booked out at their value on
-  the day and shown under Transfers, apart from sales.
+- **Bitpanda.** Coins and metals (in grams). The cost of a buy includes its fee. What was received without buying it
+  enters at the value of that day. The lines above the table (name, date of birth, email) are cut off in the browser and
+  never stored. Shares and ETFs are not supported yet: the dashboard says so if there are any.
+- **Young Platform.** The report of orders, in euros. A fee charged in the coin is taken off the coins received. The report
+  has no deposits or withdrawals, so euros left on the account are not counted. The full list of movements is another
+  format, not supported yet.
+- Average cost is the running weighted average in EUR.
+- Coins withdrawn from Crypto.com are neither a gain nor a loss. They leave at cost, take that cost back if they return,
+  and are listed apart, outside the totals. Coins sent to another person leave at cost.
+- Coins that arrive from outside beyond what was sent there count as bought at the price of that day. If they were earned
+  by trading elsewhere, say so on the dashboard (Arrived from an outside wallet) and their value counts as profit.
+- Coins sent outside and spent or lost in those trades: mark them "Spent trading" there, and their cost counts against
+  the profit. The mark covers what was sent up to that moment, not later withdrawals.
+- Not covered: the Crypto.com cash and card accounts, the Revolut bank account and Revolut crypto.
 
 ## Next
 
-- [ ] One source of truth: the app's database replaces the spreadsheet, the engine reads from it
+- [ ] One source of truth: `data/portfolio.json` replaces the spreadsheet, the engine reads from it
 - [ ] A true time-weighted return from dated transactions, in both halves
 - [ ] Port the sector view from the engine to the app
 - [ ] Sample data set, so the project runs without a real portfolio
-- [ ] More statement parsers (the Excel tracker itself, other brokers)
-- [ ] Tests for the parsers and the P&L maths (today they are checked by hand against real statements)
-- [ ] Transfers to an own wallet should carry their cost with them, not count as a gain or loss
+- [ ] More platforms: Bitget, Bybit EU, Backpack, Blockchain.com, Coinbase, Young Platform's full list of movements
+- [ ] Self-custody wallets (Phantom, and Jupiter swaps through it), read from the public address. Match transfers by their
+      transaction hash, so they replace the "Trading profit" and "Spent trading" choices instead of counting twice
+- [ ] Bitpanda shares and ETFs
+- [ ] Import the Excel tracker itself
+- [ ] Portfolio value over time
 - [ ] Sign-in and per-user data checked end to end before the app is hosted anywhere public

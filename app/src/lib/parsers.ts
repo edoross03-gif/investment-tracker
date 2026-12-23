@@ -1,344 +1,616 @@
-// Real parsers for Revolut (.xlsx) and Crypto.com (.csv).
-// Each returns { positions, realized, notes }.
+// Statement parsers: Revolut trading account, Crypto.com app, Bitpanda, Young Platform.
+// Pure functions, no I/O: tested in tests/parsers.test.ts.
+
+export type Source = "revolut" | "crypto.com" | "bitpanda" | "young";
+/** Metals are held and priced in grams. */
+export type AssetType = "crypto" | "stock" | "etf" | "bond" | "metal";
+export type Row = Record<string, string>;
 
 export type ParsedPosition = {
   ticker: string;
-  name: string | null;
-  platform: "revolut" | "crypto.com";
-  asset_type: "crypto" | "stock" | "etf" | "bond";
+  platform: Source;
+  asset_type: AssetType;
   quantity: number;
-  avg_buy_price: number;
-  buy_currency: string;
-  native_currency: string | null;
-  manual_price: boolean;
+  /** Total cost of what is still held, in EUR. */
+  cost_eur: number;
 };
 
-export type RealizedKind = "sale" | "dividend" | "coupon" | "transfer";
+export type RealizedKind = "sale" | "outside" | "dividend" | "coupon" | "fee";
 
-export type ParsedRealized = {
+export type RealizedEvent = {
+  date: string;
   ticker: string;
-  platform: "revolut" | "crypto.com";
+  platform: Source;
   kind: RealizedKind;
-  realized_eur: number;
+  eur: number;
 };
 
 export type ParseResult = {
   positions: ParsedPosition[];
-  realized: ParsedRealized[];
+  realized: RealizedEvent[];
+  /** Coins withdrawn to a wallet outside the platform and not (yet) sent back. `spent`: used up in
+   *  trades out there, so their cost is booked against the profit. */
+  movedOut: { ticker: string; quantity: number; cost_eur: number; spent: boolean }[];
+  /** Coins that arrived from an outside wallet beyond what had been sent there, valued on arrival. */
+  arrived: { ticker: string; quantity: number; value_eur: number }[];
+  /** Uninvested cash on the platform, per currency. */
+  cash: { platform: Source; currency: string; amount: number }[];
   /** Things the user should know about this parse (gaps in the history, approximations). */
   notes: string[];
 };
 
-export type Source = "revolut" | "crypto.com";
-
 /** USD → EUR rate for a date (ISO string, the first 10 characters are used). */
 export type FxLookup = (isoDate: string) => number;
 
-function parseAmt(s: unknown): [string | null, number | null] {
-  if (s == null) return [null, null];
-  const m = String(s).replace(/,/g, "").match(/([A-Z]{3})\s*(-?[\d.]+)/);
-  return m ? [m[1], parseFloat(m[2])] : [null, null];
+const EPS = 1e-9;
+const num = (s: unknown) => parseFloat(String(s ?? "").replace(/,/g, ""));
+
+const SYMBOLS: Record<string, string> = { $: "USD", "€": "EUR", "£": "GBP" };
+
+/** "USD 1,234.50", "EUR -14.63", "-$5.20" → currency and signed value. */
+export function parseAmount(s: unknown): { currency: string | null; value: number } | null {
+  const text = String(s ?? "").replace(/,/g, "");
+  const digits = text.match(/\d+(\.\d+)?|\.\d+/);
+  if (!digits) return null;
+  const code = text.match(/[A-Z]{3}/)?.[0] ?? SYMBOLS[text.match(/[$€£]/)?.[0] ?? ""] ?? null;
+  const negative = text.slice(0, digits.index).includes("-");
+  return { currency: code, value: parseFloat(digits[0]) * (negative ? -1 : 1) };
 }
 
-function isISIN(t: string | null | undefined): boolean {
-  return /^[A-Z]{2}[A-Z0-9]{9}\d$/.test(t || "");
+export function isISIN(t: string): boolean {
+  return /^[A-Z]{2}[A-Z0-9]{9}\d$/.test(t);
 }
 
-export function parseRevolut(rows: Record<string, unknown>[]): ParseResult {
+/** Oldest first. Rows of the same instant: what comes in before what goes out. */
+function chronological(rows: Row[], dateCol: string, isOutflow: (r: Row) => boolean): Row[] {
+  return rows
+    .map((r) => ({ r, t: new Date(r[dateCol]).getTime(), out: isOutflow(r) ? 1 : 0 }))
+    .sort((a, b) => a.t - b.t || a.out - b.out)
+    .map((x) => x.r);
+}
+
+type Lot = { qty: number; cost: number };
+
+/** Takes `out` units from a lot at average cost. `missing` is what the history cannot explain. */
+function takeOut(p: Lot, out: number): { cost: number; missing: number } {
+  const avg = p.qty > EPS ? p.cost / p.qty : 0;
+  const known = Math.min(out, Math.max(p.qty, 0));
+  p.qty -= known;
+  p.cost = p.qty > EPS ? avg * p.qty : 0;
+  if (p.qty <= EPS) p.qty = 0;
+  return { cost: avg * known, missing: out - known };
+}
+
+function incompleteNote(platform: string, tickers: string[]): string {
+  return (
+    `${platform}: more ${tickers.join(", ")} went out than the statements show coming in, so its ` +
+    `figures are not reliable. Add the older statements, back to the first one.`
+  );
+}
+
+// ─── Revolut ────────────────────────────────────────────────────────────────
+
+export function parseRevolut(rows: Row[]): ParseResult {
   // Revolut lists European shares under their local symbol (DHL, NESR) and trades them in EUR.
   // The price feed needs the exchange suffix: without it the bare symbol can be a different
   // company altogether (NESR alone is a US-listed oil-services firm, not Nestlé).
-  const TICKER_MAP: Record<string, string> = {};
-  const eurTickers = new Set<string>();
-  for (const r of rows) {
-    if (r["Ticker"] && String(r["Currency"]) === "EUR") eurTickers.add(String(r["Ticker"]));
-  }
-  const mapTk = (t: string) =>
-    TICKER_MAP[t] || (eurTickers.has(t) && !isISIN(t) && !t.includes(".") ? `${t}.DE` : t);
-  const nativeBy: Record<string, string> = {};
+  const eurTickers = new Set(
+    rows.filter((r) => r.Ticker && r.Currency === "EUR").map((r) => r.Ticker),
+  );
+  const symbol = (t: string) =>
+    eurTickers.has(t) && !isISIN(t) && !t.includes(".") ? `${t}.DE` : t;
 
-  const trades = rows
-    .filter(
-      (r) =>
-        ["BUY - MARKET", "SELL - MARKET", "STOCK SPLIT", "BOND REDEMPTION"].includes(String(r["Type"])) &&
-        r["Ticker"]
-    )
-    .sort(
-      (a, b) =>
-        new Date(String(a["Date"])).getTime() - new Date(String(b["Date"])).getTime()
-    );
+  const lots: Record<string, Lot> = {};
+  const cash: Record<string, number> = {};
+  const realized: RealizedEvent[] = [];
+  const short = new Set<string>();
+  const ignored = new Set<string>();
 
-  const byTicker: Record<string, { qty: number; cost: number }> = {};
-  const realizedBy: Record<string, number> = {};
-  for (const r of trades) {
-    const tk = mapTk(String(r["Ticker"]));
-    nativeBy[tk] = String(r["Currency"] || "USD");
-    const p = byTicker[tk] || (byTicker[tk] = { qty: 0, cost: 0 });
-    const qty = parseFloat(String(r["Quantity"])) || 0;
-    const fx = parseFloat(String(r["FX Rate"])) || 1;
-    const [, totVal] = parseAmt(r["Total Amount"]);
-    const type = String(r["Type"]);
-    if (type === "BUY - MARKET") {
-      p.cost += (totVal || 0) / (fx || 1);
-      p.qty += qty;
-    } else if (type === "SELL - MARKET" || type === "BOND REDEMPTION") {
+  const isOut = (r: Row) => /^(SELL|BOND REDEMPTION)/.test(r.Type);
+  for (const r of chronological(rows, "Date", isOut)) {
+    const type = r.Type;
+    const total = parseAmount(r["Total Amount"]);
+    const value = total?.value ?? 0;
+    const currency = total?.currency ?? r.Currency ?? "USD";
+    const eur = value / (num(r["FX Rate"]) || 1);
+    const qty = num(r.Quantity) || 0;
+    const tk = r.Ticker ? symbol(r.Ticker) : "";
+    const lot = () => (lots[tk] ??= { qty: 0, cost: 0 });
+    const addCash = (v: number) => (cash[currency] = (cash[currency] ?? 0) + v);
+    const book = (kind: RealizedKind, amount: number) =>
+      realized.push({
+        date: r.Date.slice(0, 10),
+        ticker: tk || "Account",
+        platform: "revolut",
+        kind,
+        eur: amount,
+      });
+
+    if (/^BUY/.test(type) && tk) {
+      lot().qty += qty;
+      lot().cost += Math.abs(eur);
+      addCash(-Math.abs(value));
+    } else if (isOut(r) && tk) {
       // A redeemed bond leaves the account like a sale at its redemption value.
-      const avg = p.qty > 1e-9 ? p.cost / p.qty : 0;
-      const proceeds = (totVal || 0) / (fx || 1);
-      realizedBy[tk] = (realizedBy[tk] || 0) + (proceeds - avg * qty);
-      p.qty -= qty;
-      p.cost = p.qty > 1e-9 ? avg * p.qty : 0;
-    } else if (type === "STOCK SPLIT") {
-      p.qty += qty;
+      const { cost, missing } = takeOut(lot(), qty);
+      if (missing > 1e-6) short.add(tk);
+      // Units without a known purchase are left out: counting them as pure profit would be wrong.
+      const share = qty > 0 ? (qty - missing) / qty : 0;
+      book("sale", Math.abs(eur) * share - cost);
+      addCash(Math.abs(value));
+    } else if (type === "STOCK SPLIT" && tk) {
+      lot().qty += qty;
+    } else if (/^DIVIDEND/.test(type)) {
+      book("dividend", eur);
+      addCash(value);
+    } else if (type === "BOND COUPON") {
+      book("coupon", eur);
+      addCash(value);
+    } else if (/FEE/.test(type)) {
+      book("fee", eur);
+      addCash(value);
+    } else if (type === "CASH TOP-UP") {
+      addCash(Math.abs(value));
+    } else if (type === "CASH WITHDRAWAL") {
+      addCash(-Math.abs(value));
+    } else if (!/^TRANSFER FROM REVOLUT/.test(type)) {
+      ignored.add(type || "(empty)");
     }
   }
 
-  const incomeBy: Record<string, { dividend: number; coupon: number }> = {};
-  for (const r of rows) {
-    if (!r["Ticker"]) continue;
-    const tk = mapTk(String(r["Ticker"]));
-    const fx = parseFloat(String(r["FX Rate"])) || 1;
-    const [, totVal] = parseAmt(r["Total Amount"]);
-    const eur = (totVal || 0) / (fx || 1);
-    const t = String(r["Type"]);
-    if (t === "DIVIDEND" || t === "DIVIDEND TAX (CORRECTION)") {
-      (incomeBy[tk] || (incomeBy[tk] = { dividend: 0, coupon: 0 })).dividend += eur;
-    } else if (t === "BOND COUPON") {
-      (incomeBy[tk] || (incomeBy[tk] = { dividend: 0, coupon: 0 })).coupon += eur;
-    }
+  const notes: string[] = [];
+  if (short.size) notes.push(incompleteNote("Revolut", [...short]));
+  if (ignored.size) {
+    notes.push(
+      `Revolut: rows of type ${[...ignored].join(", ")} are not supported yet and were left out.`,
+    );
+  }
+  const cashList = Object.entries(cash)
+    .map(([currency, amount]) => ({ platform: "revolut" as const, currency, amount }))
+    .filter((c) => Math.abs(c.amount) >= 0.01);
+  if (cashList.some((c) => c.amount < 0)) {
+    notes.push(
+      "Revolut: the cash balance comes out negative, so a statement is probably missing. Cash is left out.",
+    );
   }
 
-  const positions: ParsedPosition[] = [];
-  for (const [tk, p] of Object.entries(byTicker)) {
-    if (p.qty <= 1e-6) continue;
-    const bond = isISIN(tk);
-    positions.push({
-      ticker: tk,
-      name: tk,
-      platform: "revolut",
-      asset_type: bond ? "bond" : "stock",
-      quantity: p.qty,
-      avg_buy_price: p.cost / p.qty,
-      buy_currency: "EUR",
-      native_currency: nativeBy[tk] || "USD",
-      manual_price: bond,
-    });
-  }
-
-  const realized: ParsedRealized[] = [];
-  for (const [tk, rz] of Object.entries(realizedBy)) {
-    if (Math.abs(rz) >= 0.01)
-      realized.push({ ticker: tk, platform: "revolut", kind: "sale", realized_eur: rz });
-  }
-  for (const [tk, inc] of Object.entries(incomeBy)) {
-    if (Math.abs(inc.dividend) >= 0.01)
-      realized.push({ ticker: tk, platform: "revolut", kind: "dividend", realized_eur: inc.dividend });
-    if (Math.abs(inc.coupon) >= 0.01)
-      realized.push({ ticker: tk, platform: "revolut", kind: "coupon", realized_eur: inc.coupon });
-  }
-  return { positions, realized, notes: [] };
+  return {
+    positions: Object.entries(lots)
+      .filter(([, p]) => p.qty > 1e-6)
+      .map(([ticker, p]) => ({
+        ticker,
+        platform: "revolut" as const,
+        asset_type: isISIN(ticker) ? ("bond" as const) : ("stock" as const),
+        quantity: p.qty,
+        cost_eur: p.cost,
+      })),
+    realized,
+    movedOut: [],
+    arrived: [],
+    cash: cashList.some((c) => c.amount < 0) ? [] : cashList,
+    notes,
+  };
 }
 
-// Moves between the user's own wallets on Crypto.com (staking lock-ups, Earn, Supercharger).
+// ─── Crypto.com ─────────────────────────────────────────────────────────────
+
+// Moves between the user's own balances on Crypto.com (staking lock-ups, Earn, Supercharger).
 // The coins never leave the account, so they change neither the quantity held nor its cost.
-const INTERNAL_KIND = /lockup|crypto_earn_program_(created|withdrawn)|supercharger_(deposit|withdrawal)/;
+const INTERNAL = /lockup|crypto_earn_program_(created|withdrawn)|supercharger_(deposit|withdrawal)/;
+// To and from a wallet outside the app: not a sale, not a purchase.
+const TO_WALLET = /^(crypto_withdrawal|crypto_to_exchange_transfer)/;
+const FROM_WALLET = /^(crypto_deposit|exchange_to_crypto_transfer)/;
+// Coins sent to another person: they leave at cost, without a gain or a loss.
+const TO_PERSON = /^crypto_transfer|p2p_transfer/;
 
 /**
- * Crypto.com statement → positions at average cost.
+ * Crypto.com statements → positions at average cost, in EUR.
  *
- * Pass the rows of EVERY statement of the account, oldest to newest in any order: a statement
- * read alone starts from zero and gives wrong quantities and costs for anything bought before it.
+ * Pass the rows of EVERY statement of the account: one read alone starts from zero and gives wrong
+ * quantities and costs for anything bought before it.
  *
- * `usdToEur` converts the rows whose "Native Amount" is in USD. Without it they count 1:1.
+ * `tradedOutside`: coins whose extra arrivals are profit made trading in an outside wallet. For any
+ * other coin the extra counts as bought at the value of the day, so it brings no profit by itself.
+ *
+ * `spentOutside`: coin → time up to which what was sent out, and did not return, went into those
+ * trades. Its cost is booked as a loss. Anything sent later is a new question.
  */
 export function parseCryptoCom(
-  rows: Record<string, unknown>[],
-  usdToEur: FxLookup = () => 1,
+  rows: Row[],
+  usdToEur: FxLookup,
+  tradedOutside: string[] = [],
+  spentOutside: Record<string, string> = {},
 ): ParseResult {
-  const SALE_KINDS = new Set([
-    "card_top_up",
-    "crypto_viban_exchange",
-    "crypto_exchange",
-    "dust_conversion_debited",
-    "viban_purchase",
-    "crypto_wallet_swap_debited",
-  ]);
+  const lots: Record<string, Lot> = {};
+  const outside: Record<string, Lot> = {};
+  const arrived: Record<string, Lot> = {};
+  const realized: RealizedEvent[] = [];
+  const short: Record<string, number> = {};
 
-  const sorted = [...rows].sort(
-    (a, b) =>
-      new Date(String(a["Timestamp (UTC)"])).getTime() -
-      new Date(String(b["Timestamp (UTC)"])).getTime()
-  );
-
-  const byCur: Record<string, { qty: number; cost: number }> = {};
-  const realizedBy: Record<string, { sale: number; transfer: number }> = {};
-  const shortfall: Record<string, number> = {};
-  const otherNative = new Set<string>();
-
-  const acquire = (cur: string, qty: number, costEur: number) => {
-    const p = byCur[cur] || (byCur[cur] = { qty: 0, cost: 0 });
+  const add = (book: Record<string, Lot>, cur: string, qty: number, cost: number) => {
+    const p = (book[cur] ??= { qty: 0, cost: 0 });
     p.qty += qty;
-    p.cost += costEur;
+    p.cost += cost;
   };
 
-  for (const r of sorted) {
-    const kind = r["Transaction Kind"] ? String(r["Transaction Kind"]) : "";
-    if (INTERNAL_KIND.test(kind)) continue;
+  const spent: ParseResult["movedOut"] = [];
+  const lastSent: Record<string, string> = {};
+  const toWriteOff = new Set(Object.keys(spentOutside));
+  const writeOff = (cur: string) => {
+    toWriteOff.delete(cur);
+    const p = outside[cur];
+    if (!p || p.qty <= 1e-8) return;
+    spent.push({ ticker: cur, quantity: p.qty, cost_eur: p.cost, spent: true });
+    realized.push({
+      date: lastSent[cur].slice(0, 10),
+      ticker: cur,
+      platform: "crypto.com",
+      kind: "outside",
+      eur: -p.cost,
+    });
+    delete outside[cur];
+  };
 
-    const cur = r["Currency"] ? String(r["Currency"]) : "";
-    const amt = parseFloat(String(r["Amount"]));
-    const toCur = r["To Currency"] ? String(r["To Currency"]) : "";
-    const toAmt = parseFloat(String(r["To Amount"]));
-    const natCur = r["Native Currency"] ? String(r["Native Currency"]) : "EUR";
-    const natRaw = parseFloat(String(r["Native Amount"]));
-    if (natCur !== "EUR" && natCur !== "USD") otherNative.add(natCur);
+  for (const r of chronological(rows, "Timestamp (UTC)", (x) => num(x.Amount) < 0)) {
+    const date = r["Timestamp (UTC)"];
+    for (const c of toWriteOff) if (date > spentOutside[c]) writeOff(c);
+
+    const kind = r["Transaction Kind"] ?? "";
+    if (INTERNAL.test(kind)) continue;
+
+    const cur = r.Currency ?? "";
+    const amt = num(r.Amount);
+    const toCur = r["To Currency"] ?? "";
+    const toAmt = num(r["To Amount"]);
+
     // Value of the row in EUR. The sign of "Native Amount" is not consistent across kinds.
-    const value = isNaN(natRaw)
-      ? NaN
-      : Math.abs(natRaw) * (natCur === "USD" ? usdToEur(String(r["Timestamp (UTC)"])) : 1);
+    const native = Math.abs(num(r["Native Amount"])) || 0;
+    const value =
+      r["Native Currency"] === "EUR"
+        ? native
+        : (r["Native Currency"] === "USD"
+            ? native
+            : Math.abs(num(r["Native Amount (in USD)"])) || 0) * usdToEur(date);
 
     // 1. The "Currency" leg: a coin received (amount > 0) or given up (amount < 0).
-    if (cur && cur !== "EUR" && !isNaN(amt)) {
-      if (amt > 0) {
-        acquire(cur, amt, isNaN(value) ? 0 : value);
-      } else if (amt < 0) {
-        const p = byCur[cur] || (byCur[cur] = { qty: 0, cost: 0 });
-        const out = Math.abs(amt);
-        const avg = p.qty > 1e-12 ? p.cost / p.qty : 0;
-        // More going out than the statements show coming in: the history is incomplete.
-        // Never let the quantity go negative, or later purchases get a wildly inflated cost.
-        const known = Math.min(out, Math.max(p.qty, 0));
-        if (out - known > 1e-9) shortfall[cur] = (shortfall[cur] || 0) + (out - known);
-        const proceeds = isNaN(value) ? avg * out : value;
-        const rz = proceeds - avg * known;
-        const bucket: "sale" | "transfer" = SALE_KINDS.has(kind) ? "sale" : "transfer";
-        const rb = realizedBy[cur] || (realizedBy[cur] = { sale: 0, transfer: 0 });
-        rb[bucket] += rz;
-        p.qty -= known;
-        p.cost = p.qty > 1e-12 ? avg * p.qty : 0;
+    if (cur && cur !== "EUR" && amt > 0) {
+      if (FROM_WALLET.test(kind)) {
+        // Coins coming back bring their original cost with them. Any extra enters at the value of
+        // the day, and that same value is the profit when it was earned by trading out there.
+        const { cost, missing: extra } = takeOut((outside[cur] ??= { qty: 0, cost: 0 }), amt);
+        const extraValue = value * (extra / amt);
+        add(lots, cur, amt, cost + extraValue);
+        if (extra > EPS) {
+          add(arrived, cur, extra, extraValue);
+          if (tradedOutside.includes(cur)) {
+            realized.push({
+              date: date.slice(0, 10),
+              ticker: cur,
+              platform: "crypto.com",
+              kind: "outside",
+              eur: extraValue,
+            });
+          }
+        }
+      } else {
+        add(lots, cur, amt, value);
+      }
+    } else if (cur && cur !== "EUR" && amt < 0) {
+      const out = -amt;
+      const { cost, missing } = takeOut((lots[cur] ??= { qty: 0, cost: 0 }), out);
+      if (missing > EPS) short[cur] = (short[cur] ?? 0) + missing;
+      if (TO_WALLET.test(kind)) {
+        add(outside, cur, out - missing, cost);
+        lastSent[cur] = date;
+      } else if (!TO_PERSON.test(kind)) {
+        realized.push({
+          date: date.slice(0, 10),
+          ticker: cur,
+          platform: "crypto.com",
+          kind: "sale",
+          eur: value * ((out - missing) / out) - cost,
+        });
       }
     }
 
     // 2. The "To Currency" leg: what an exchange or a fiat purchase delivered (USDT > BTC,
     //    EUR > CRO). Its cost is the value of the row. A transfer credit repeats the same
     //    coin with the opposite sign there: that is not a second leg.
-    if (toCur && toCur !== "EUR" && toCur !== cur && toAmt > 0) {
-      acquire(toCur, toAmt, isNaN(value) ? 0 : value);
-    }
+    if (toCur && toCur !== "EUR" && toCur !== cur && toAmt > 0) add(lots, toCur, toAmt, value);
   }
 
-  const positions: ParsedPosition[] = [];
-  for (const [cur, p] of Object.entries(byCur)) {
-    if (p.qty <= 1e-8) continue;
-    positions.push({
-      ticker: cur,
-      name: cur,
-      platform: "crypto.com",
-      asset_type: "crypto",
+  for (const c of toWriteOff) writeOff(c);
+
+  const shortTickers = Object.keys(short).filter((c) => short[c] > 1e-8);
+  return {
+    positions: Object.entries(lots)
+      .filter(([, p]) => p.qty > 1e-8)
+      .map(([ticker, p]) => ({
+        ticker,
+        platform: "crypto.com" as const,
+        asset_type: "crypto" as const,
+        quantity: p.qty,
+        cost_eur: p.cost,
+      })),
+    realized,
+    movedOut: [
+      ...Object.entries(outside)
+        .filter(([, p]) => p.qty > 1e-8)
+        .map(([ticker, p]) => ({ ticker, quantity: p.qty, cost_eur: p.cost, spent: false })),
+      ...spent,
+    ],
+    arrived: Object.entries(arrived).map(([ticker, p]) => ({
+      ticker,
       quantity: p.qty,
-      avg_buy_price: p.cost / p.qty,
-      buy_currency: "EUR",
-      native_currency: "USD",
-      manual_price: false,
-    });
-  }
+      value_eur: p.cost,
+    })),
+    cash: [],
+    notes: shortTickers.length ? [incompleteNote("Crypto.com", shortTickers)] : [],
+  };
+}
 
-  const realized: ParsedRealized[] = [];
-  for (const [cur, rb] of Object.entries(realizedBy)) {
-    if (Math.abs(rb.sale) >= 0.01)
-      realized.push({ ticker: cur, platform: "crypto.com", kind: "sale", realized_eur: rb.sale });
-    if (Math.abs(rb.transfer) >= 0.01)
-      realized.push({ ticker: cur, platform: "crypto.com", kind: "transfer", realized_eur: rb.transfer });
+// ─── Bitpanda ───────────────────────────────────────────────────────────────
+
+const BITPANDA_CLASS: Record<string, AssetType> = { Cryptocurrency: "crypto", Metal: "metal" };
+
+export function parseBitpanda(rows: Row[]): ParseResult {
+  const lots: Record<string, Lot & { type: AssetType }> = {};
+  const realized: RealizedEvent[] = [];
+  const short = new Set<string>();
+  const left = new Set<string>();
+  const unsupported = new Set<string>();
+  let cash = 0;
+
+  // For a buy or a sale "In/Out" is the direction of the money, for the rest that of the asset.
+  const givesUp = (r: Row) =>
+    r["Transaction Type"] === "sell" ||
+    (r["Transaction Type"] !== "buy" && r["In/Out"] === "outgoing");
+
+  for (const r of chronological(rows, "Timestamp", givesUp)) {
+    const type = r["Transaction Type"];
+    const tk = r.Asset;
+    const eur = Math.abs(num(r["Amount Fiat"])) || 0;
+    const qty = Math.abs(num(r["Amount Asset"])) || 0;
+    if (r.Fiat !== "EUR") {
+      unsupported.add(`amounts in ${r.Fiat}`);
+      continue;
+    }
+    if (r["Asset class"] === "Fiat") {
+      cash += r["In/Out"] === "outgoing" ? -eur : eur;
+      continue;
+    }
+    // Staked coins stay in the account.
+    if (/stak/i.test(type)) continue;
+    // What a buy cost includes its fee.
+    if (type === "buy") cash -= eur;
+    if (type === "sell") cash += eur;
+    const assetType = BITPANDA_CLASS[r["Asset class"]];
+    if (!assetType) {
+      unsupported.add(`${tk} (${r["Asset class"]})`);
+      continue;
+    }
+    const lot = (lots[tk] ??= { qty: 0, cost: 0, type: assetType });
+    if (!givesUp(r)) {
+      // Bought, or received (a gift, a reward, a transfer): then it enters at the value of the day.
+      lot.qty += qty;
+      lot.cost += eur;
+      continue;
+    }
+    const { cost, missing } = takeOut(lot, qty);
+    if (missing > 1e-8) short.add(tk);
+    if (type === "sell") {
+      realized.push({
+        date: r.Timestamp.slice(0, 10),
+        ticker: tk,
+        platform: "bitpanda",
+        kind: "sale",
+        eur: eur * (qty > 0 ? (qty - missing) / qty : 0) - cost,
+      });
+    } else {
+      left.add(tk);
+    }
   }
 
   const notes: string[] = [];
-  const short = Object.entries(shortfall).filter(([, q]) => q > 1e-8);
-  if (short.length > 0) {
+  if (short.size) notes.push(incompleteNote("Bitpanda", [...short]));
+  if (left.size) {
     notes.push(
-      `History looks incomplete for ${short.map(([c]) => c).join(", ")}: more went out than these ` +
-        `statements show coming in. Select every statement of the account, from the first one.`
+      `Bitpanda: some ${[...left].join(", ")} was sent out. It left at cost, without a gain or a loss, and is not in the totals.`,
     );
   }
-  if (otherNative.size > 0) {
-    notes.push(`Amounts in ${[...otherNative].join(", ")} were counted as EUR 1:1.`);
+  if (unsupported.size) {
+    notes.push(
+      `Bitpanda: ${[...unsupported].join(", ")} not supported yet, so left out of the figures.`,
+    );
   }
-  return { positions, realized, notes };
+  if (cash <= -0.01) {
+    notes.push(
+      "Bitpanda: the cash balance comes out negative, so part of the history is probably missing. Cash is left out.",
+    );
+  }
+  return {
+    positions: Object.entries(lots)
+      .filter(([, p]) => p.qty > 1e-8)
+      .map(([ticker, p]) => ({
+        ticker,
+        platform: "bitpanda" as const,
+        asset_type: p.type,
+        quantity: p.qty,
+        cost_eur: p.cost,
+      })),
+    realized,
+    movedOut: [],
+    arrived: [],
+    cash: cash >= 0.01 ? [{ platform: "bitpanda", currency: "EUR", amount: cash }] : [],
+    notes,
+  };
+}
+
+// ─── Young Platform ─────────────────────────────────────────────────────────
+
+/**
+ * The report of orders: one row per fill, `volume` of the coin for `amount` euros, fee apart in its
+ * own currency. It has no deposits or withdrawals, so the euros left on the account are unknown.
+ */
+export function parseYoung(rows: Row[]): ParseResult {
+  const lots: Record<string, Lot> = {};
+  const realized: RealizedEvent[] = [];
+  const short = new Set<string>();
+  const unsupported = new Set<string>();
+
+  for (const r of chronological(rows, "date", (x) => x.side === "SELL")) {
+    const coin = r.base;
+    const fee = num(r.brokerage) || 0;
+    const feeIn = (currency: string) => (r.brokerage_currency === currency ? fee : 0);
+    const known = !fee || [coin, "EUR"].includes(r.brokerage_currency);
+    if (r.quote !== "EUR" || !known || !["BUY", "SELL"].includes(r.side)) {
+      unsupported.add(`${r.side} ${coin}/${r.quote}`);
+      continue;
+    }
+    const lot = (lots[coin] ??= { qty: 0, cost: 0 });
+    if (r.side === "BUY") {
+      lot.qty += num(r.volume) - feeIn(coin);
+      lot.cost += num(r.amount) + feeIn("EUR");
+      continue;
+    }
+    const qty = num(r.volume) + feeIn(coin);
+    const { cost, missing } = takeOut(lot, qty);
+    if (missing > 1e-8) short.add(coin);
+    realized.push({
+      date: r.date.slice(0, 10),
+      ticker: coin,
+      platform: "young",
+      kind: "sale",
+      eur: (num(r.amount) - feeIn("EUR")) * (qty > 0 ? (qty - missing) / qty : 0) - cost,
+    });
+  }
+
+  const notes: string[] = [];
+  if (short.size) notes.push(incompleteNote("Young Platform", [...short]));
+  if (unsupported.size) {
+    notes.push(
+      `Young Platform: orders of type ${[...unsupported].join(", ")} are not supported yet and were left out.`,
+    );
+  }
+  return {
+    positions: Object.entries(lots)
+      .filter(([, p]) => p.qty > 1e-8)
+      .map(([ticker, p]) => ({
+        ticker,
+        platform: "young" as const,
+        asset_type: "crypto" as const,
+        quantity: p.qty,
+        cost_eur: p.cost,
+      })),
+    realized,
+    movedOut: [],
+    arrived: [],
+    cash: [],
+    notes,
+  };
+}
+
+// ─── Recognising and merging files ──────────────────────────────────────────
+
+export const DATE_COLUMN: Record<Source, string> = {
+  revolut: "Date",
+  "crypto.com": "Timestamp (UTC)",
+  bitpanda: "Timestamp",
+  young: "date",
+};
+
+/**
+ * Bitpanda puts a few lines above the table: a disclaimer, then the holder's name, date of birth and
+ * email. They are cut off here, before anything is parsed, sent or stored.
+ */
+export function skipPreamble(csv: string): string {
+  const table = csv.search(/^"?Transaction ID"?,/m);
+  return table > 0 ? csv.slice(table) : csv;
 }
 
 /**
- * USD → EUR rates for the dates given (ECB reference rates via frankfurter.dev, one request).
- * If the rates cannot be loaded, falls back to `fallbackRate` for every date and says so.
+ * Crypto.com's Excel exports store the time as a day count (45000.521…), its CSV exports as text.
+ * Both must read the same, or a transaction present in one of each would count twice.
  */
-export async function loadUsdEurRates(
-  isoDates: string[],
-  fallbackRate = 0.92,
-): Promise<{ lookup: FxLookup; approximate: boolean }> {
-  const days = [...new Set(isoDates.map((d) => d.slice(0, 10)))].sort();
-  if (days.length === 0) return { lookup: () => fallbackRate, approximate: false };
-  try {
-    const res = await fetch(
-      `https://api.frankfurter.dev/v1/${days[0]}..${days[days.length - 1]}?base=USD&symbols=EUR`
-    );
-    if (!res.ok) throw new Error(`rates: HTTP ${res.status}`);
-    const json = (await res.json()) as { rates?: Record<string, { EUR?: number }> };
-    const series = Object.entries(json.rates ?? {})
-      .map(([d, v]) => [d, v.EUR] as [string, number | undefined])
-      .filter((e): e is [string, number] => typeof e[1] === "number")
-      .sort((a, b) => (a[0] < b[0] ? -1 : 1));
-    if (series.length === 0) throw new Error("rates: empty");
-    const lookup: FxLookup = (iso) => {
-      const day = iso.slice(0, 10);
-      // Rates exist for business days only: use the last one on or before the date.
-      let rate = series[0][1];
-      for (const [d, v] of series) {
-        if (d > day) break;
-        rate = v;
-      }
-      return rate;
-    };
-    return { lookup, approximate: false };
-  } catch {
-    return { lookup: () => fallbackRate, approximate: true };
-  }
+export function excelTimestamp(cell: string): string {
+  if (!/^\d+(\.\d+)?$/.test(cell)) return cell;
+  const seconds = Math.round((Number(cell) - 25_569) * 86_400); // 25569 = 1 Jan 1970
+  return new Date(seconds * 1000).toISOString().slice(0, 19).replace("T", " ");
 }
 
-/** Reads one statement file into rows keyed by column header. */
-export async function readFileRows(file: File): Promise<Record<string, unknown>[]> {
-  const name = file.name.toLowerCase();
-  if (name.endsWith(".csv")) {
-    const Papa = (await import("papaparse")).default;
-    const text = await file.text();
-    const out = Papa.parse<Record<string, unknown>>(text, {
-      header: true,
-      skipEmptyLines: true,
-      dynamicTyping: false,
-    });
-    return out.data;
-  }
-  if (name.endsWith(".xlsx") || name.endsWith(".xls")) {
-    const XLSX = await import("xlsx");
-    const buf = await file.arrayBuffer();
-    const wb = XLSX.read(buf, { type: "array" });
-    const ws = wb.Sheets[wb.SheetNames[0]];
-    return XLSX.utils.sheet_to_json<Record<string, unknown>>(ws, { defval: "" });
-  }
-  throw new Error("Unsupported file type. Use .csv or .xlsx");
-}
-
-/** Reads several statements of the same platform and drops rows that appear in more than one. */
-export async function readStatements(files: File[]): Promise<Record<string, unknown>[]> {
-  const seenInEarlierFiles = new Set<string>();
-  const all: Record<string, unknown>[] = [];
-  for (const f of files) {
-    const keys: string[] = [];
-    for (const row of await readFileRows(f)) {
-      const key = JSON.stringify(row);
-      keys.push(key);
-      // Two identical rows inside one statement are two real transactions: keep both.
-      if (seenInEarlierFiles.has(key)) continue;
-      all.push(row);
+/** Tells which platform a file comes from. Throws a message the user can act on if it is neither. */
+export function detectSource(fileName: string, rows: Row[]): Source {
+  if (rows.length === 0) throw new Error("The file has no transactions.");
+  const has = (...cols: string[]) => cols.every((c) => c in rows[0]);
+  let source: Source;
+  if (has("Timestamp (UTC)", "Transaction Kind", "Currency", "Amount", "Native Amount")) {
+    if (/^(fiat|card)_transactions/i.test(fileName)) {
+      // Its "SOL -> EUR" lines are the same sales the Crypto Wallet export lists as "Sold SOL".
+      throw new Error(
+        "Not needed: coins sold to your card or cash balance are already counted from the Crypto Wallet export. The rest of this file is spending, not investing.",
+      );
     }
-    for (const k of keys) seenInEarlierFiles.add(k);
+    source = "crypto.com";
+  } else if (has("Date", "Ticker", "Type", "Quantity", "Total Amount", "FX Rate")) {
+    source = "revolut";
+  } else if (has("Transaction ID", "Timestamp", "Transaction Type", "In/Out", "Asset class")) {
+    source = "bitpanda";
+  } else if (has("id", "base", "quote", "volume", "brokerage", "side", "date")) {
+    source = "young";
+  } else if (has("Started Date") || has("Completed Date")) {
+    throw new Error(
+      "This is the Revolut bank account statement. Export the one from Invest (trading account) instead.",
+    );
+  } else {
+    throw new Error(
+      "Not a statement I recognise. Use the Revolut trading account statement (Excel), the Crypto.com Crypto Wallet export (Excel or CSV), the Bitpanda transaction history (CSV) or the Young Platform report of orders (CSV).",
+    );
+  }
+  const bad = rows.find((r) => !/^\d{4}-\d{2}-\d{2}/.test(r[DATE_COLUMN[source]]));
+  if (bad) {
+    throw new Error(
+      `Date "${bad[DATE_COLUMN[source]]}" is not in the original format. Upload the file as exported, without re-saving it in Excel.`,
+    );
+  }
+  return source;
+}
+
+/** What makes a transaction the same one in two overlapping exports. */
+function rowKey(source: Source, r: Row): string {
+  if (source === "bitpanda") return r["Transaction ID"];
+  if (source === "young") return r.id;
+  // Excel files cut amounts at 15 digits and CSV files do not: compare 12.
+  const n = (s: string) => (Number.isNaN(num(s)) ? "" : Number(num(s).toPrecision(12)));
+  return source === "revolut"
+    ? [r.Date, r.Ticker, r.Type, n(r.Quantity), parseAmount(r["Total Amount"])?.value ?? ""].join(
+        "|",
+      )
+    : [
+        r["Timestamp (UTC)"],
+        r["Transaction Kind"],
+        r.Currency,
+        n(r.Amount),
+        r["To Currency"],
+        n(r["To Amount"]),
+      ].join("|");
+}
+
+/**
+ * Joins the statements of one platform and drops the rows that overlapping exports repeat.
+ * Two identical rows inside ONE statement are two real transactions, so both are kept.
+ */
+export function mergeStatements(source: Source, files: Row[][]): Row[] {
+  const kept: Record<string, number> = {};
+  const all: Row[] = [];
+  for (const rows of files) {
+    const inThisFile: Record<string, number> = {};
+    for (const r of rows) {
+      const key = rowKey(source, r);
+      inThisFile[key] = (inThisFile[key] ?? 0) + 1;
+      if (inThisFile[key] <= (kept[key] ?? 0)) continue;
+      kept[key] = inThisFile[key];
+      all.push(r);
+    }
   }
   return all;
 }
