@@ -17,6 +17,7 @@ sector allocation and time-weighted return.
 machines and other websites (`app/src/start.ts`, `app/vite.config.ts`). Statements and settings are kept in
 `data/portfolio.json`, which git ignores. The only thing sent out is the list of symbols to price. The Supabase code
 (`app/supabase/`, `app/drizzle/`, `app/src/integrations/`) is left from the prototype and no longer used.
+The version with Supabase sign-in and per-user access is kept on the `sign-in-version` branch, for when the app goes online.
 
 ## Folders
 
