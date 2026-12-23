@@ -6,6 +6,35 @@
 Tracks a multi-broker portfolio (stocks, ETFs, bonds, crypto) in one currency: positions, unrealized and realized P&L,
 sector allocation and time-weighted return.
 
+## Platforms
+
+Drop in the files each platform lets you export, and the app joins them into one portfolio.
+
+**Working today**
+
+<table>
+  <tr>
+    <td align="center" width="25%"><img src="docs/platforms/revolut.png" width="150" alt="Revolut logo"><br><b>Revolut</b><br><sub>Shares, bonds and cash</sub></td>
+    <td align="center" width="25%"><img src="docs/platforms/crypto-com.png" width="150" alt="Crypto.com logo"><br><b>Crypto.com</b><br><sub>Crypto Wallet</sub></td>
+    <td align="center" width="25%"><img src="docs/platforms/bitpanda.png" width="150" alt="Bitpanda logo"><br><b>Bitpanda</b><br><sub>Coins and metals</sub></td>
+    <td align="center" width="25%"><img src="docs/platforms/young-platform.png" width="150" alt="Young Platform logo"><br><b>Young Platform</b><br><sub>Buy and sell orders</sub></td>
+  </tr>
+</table>
+
+**Coming next**
+
+<table>
+  <tr>
+    <td align="center" width="20%"><img src="docs/platforms/phantom.png" width="150" alt="Phantom logo"><br><b>Phantom</b><br><sub>With Jupiter swaps</sub></td>
+    <td align="center" width="20%"><img src="docs/platforms/bybit-eu.png" width="150" alt="Bybit EU logo"><br><b>Bybit EU</b><br><sub>Planned</sub></td>
+    <td align="center" width="20%"><img src="docs/platforms/bitget.png" width="150" alt="Bitget logo"><br><b>Bitget</b><br><sub>Planned</sub></td>
+    <td align="center" width="20%"><img src="docs/platforms/backpack.png" width="150" alt="Backpack logo"><br><b>Backpack</b><br><sub>Planned</sub></td>
+    <td align="center" width="20%"><img src="docs/platforms/blockchain-com.png" width="150" alt="Blockchain.com logo"><br><b>Blockchain.com</b><br><sub>Planned</sub></td>
+  </tr>
+</table>
+
+<sub>Logos belong to their owners and only show which platforms the app reads. This project is not affiliated with them.</sub>
+
 ## Status
 
 | Part | What it does today | State |
@@ -105,8 +134,9 @@ price typed by hand. To back up the app, copy `data/portfolio.json`. `PORTFOLIO_
 - [ ] A true time-weighted return from dated transactions, in both halves
 - [ ] Port the sector view from the engine to the app
 - [ ] Sample data set, so the project runs without a real portfolio
-- [ ] More platforms: Bitget, Bybit EU, Backpack, Blockchain.com, Coinbase, Young Platform's full list of movements
-- [ ] Self-custody wallets (Phantom, and Jupiter swaps through it), read from the public address. Match transfers by their
+- [ ] The platforms under [Coming next](#platforms), and maybe Coinbase
+- [ ] Young Platform's full list of movements, with deposits and withdrawals
+- [ ] Read self-custody wallets (Phantom) from their public address. Match transfers by their
       transaction hash, so they replace the "Trading profit" and "Spent trading" choices instead of counting twice
 - [ ] Bitpanda shares and ETFs
 - [ ] Import the Excel tracker itself
